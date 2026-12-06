@@ -17,7 +17,9 @@ import {
   generateRoomCode,
   getFullPlayerPoolSummary,
   handlePlaceBid,
+  handleRtmDecision,
   joinRoom,
+  launchAuctionFromRetention,
   openNextLot,
   pauseAuction,
   reauctionPlayer,
@@ -25,9 +27,11 @@ import {
   resumeAuction,
   scheduleBotsForCurrentLot,
   startAuction,
+  submitTeamRetentions,
   tickRoom,
   timingSafeTokenEquals,
   toggleParticipantReady,
+  triggerAcceleratedRound,
   undoLastBid,
   updateLobbyConfig,
   updateTeamSettings,
@@ -377,30 +381,16 @@ async function startServer(): Promise<void> {
   await restoreRoomsSnapshot();
   const app = express();
   app.set('trust proxy', 1);
-  const allowedOrigins = (process.env.ALLOWED_ORIGINS || '')
-    .split(',')
-    .map((s) => s.trim().replace(/\/+$/, ''))
-    .filter(Boolean);
-
-  app.use((req, res, next) => {
-    const origin = req.headers.origin;
-    if (origin && (allowedOrigins.length === 0 || allowedOrigins.includes(origin))) {
-      res.setHeader('Access-Control-Allow-Origin', origin);
-      res.setHeader('Vary', 'Origin');
-      res.setHeader('Access-Control-Allow-Methods', 'GET,POST,OPTIONS');
-      res.setHeader(
-        'Access-Control-Allow-Headers',
-        String(req.headers['access-control-request-headers'] || 'Content-Type, X-Requested-With'),
-      );
-      res.setHeader('Access-Control-Max-Age', '86400');
-    }
-    if (req.method === 'OPTIONS') {
-      res.sendStatus(204);
-      return;
-    }
-    next();
-  });
   app.use(express.json({ limit: '256kb' }));
+
+  app.get('/health', (_req, res) => {
+    res.json({
+      ok: true,
+      app: 'Real Auction 26',
+      activeRooms: rooms.size,
+      serverTime: Date.now(),
+    });
+  });
 
   app.get('/api/health', (_req, res) => {
     const geminiKey = process.env.GEMINI_API_KEY?.trim();
@@ -702,6 +692,28 @@ async function startServer(): Promise<void> {
           broadcastRoomState(roomCode);
           break;
         }
+        case 'retention:submit': {
+          const teamId = typeof msg.teamId === 'string' ? msg.teamId : '';
+          const playerIds = Array.isArray(msg.playerIds)
+            ? msg.playerIds.filter((id): id is string => typeof id === 'string')
+            : [];
+          const err = submitTeamRetentions(runtime, clientId, teamId, playerIds);
+          if (err) sendToSocket(ws, { type: 'room:error', message: err });
+          else {
+            broadcastRoomState(roomCode);
+            void writeRoomsSnapshot();
+          }
+          break;
+        }
+        case 'retention:launch_auction': {
+          const err = launchAuctionFromRetention(runtime, clientId);
+          if (err) sendToSocket(ws, { type: 'room:error', message: err });
+          else {
+            broadcastRoomState(roomCode);
+            void writeRoomsSnapshot();
+          }
+          break;
+        }
         case 'auction:start': {
           const err = startAuction(runtime, clientId);
           if (err) sendToSocket(ws, { type: 'room:error', message: err });
@@ -709,6 +721,34 @@ async function startServer(): Promise<void> {
             broadcastRoomState(roomCode);
             void writeRoomsSnapshot();
           }
+          break;
+        }
+        case 'auction:rtm_decision': {
+          const action =
+            msg.action === 'exercise' ||
+            msg.action === 'decline' ||
+            msg.action === 'counter' ||
+            msg.action === 'keep_bid' ||
+            msg.action === 'match'
+              ? msg.action
+              : null;
+          if (!action) {
+            sendToSocket(ws, { type: 'room:error', message: 'Invalid RTM action.' });
+            break;
+          }
+          const counterAmount =
+            typeof msg.counterAmount === 'number' && Number.isFinite(msg.counterAmount)
+              ? msg.counterAmount
+              : undefined;
+          const err = handleRtmDecision(runtime, clientId, action, counterAmount, false);
+          if (err) sendToSocket(ws, { type: 'room:error', message: err });
+          else broadcastRoomState(roomCode);
+          break;
+        }
+        case 'auction:accelerated_round': {
+          const err = triggerAcceleratedRound(runtime, clientId);
+          if (err) sendToSocket(ws, { type: 'room:error', message: err });
+          else broadcastRoomState(roomCode);
           break;
         }
         case 'auction:bid': {
